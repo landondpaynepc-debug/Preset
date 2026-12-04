@@ -33,6 +33,9 @@ def save(guild, **changes):
 
 DEFAULT_TYPES = {"Support": {"description": "Get help from staff.", "questions": ["How can we help?"]}}
 PANEL_CHANNEL = 1578295912323743886
+WELCOME_CHANNEL = 1578460044524126300
+JOIN_ROLE = 1578265503124824154
+WELCOME_EMOJI = "<:Preset:1578152768911315015>"
 TICKET_CATEGORY = 1578296306600779957
 STAFF_ROLE = 1578290776729976882
 
@@ -467,6 +470,17 @@ class Preset(commands.Bot):
             self.health_runner = runner
         panel_channel = self.get_channel(PANEL_CHANNEL)
         category = self.get_channel(TICKET_CATEGORY)
+        welcome = self.get_channel(WELCOME_CHANNEL)
+        if isinstance(welcome, discord.TextChannel):
+            me = welcome.guild.me
+            permissions = welcome.permissions_for(me)
+            role = welcome.guild.get_role(JOIN_ROLE)
+            emoji = self.get_emoji(1578152768911315015)
+            logging.getLogger("discord.client").info(
+                "Welcome checks: channel writable=%s, join role assignable=%s, Preset emoji available=%s",
+                permissions.view_channel and permissions.send_messages,
+                bool(role and me.guild_permissions.manage_roles and role.is_assignable()),
+                bool(emoji and emoji.is_usable()))
         logging.getLogger("discord.client").info(
             "Preset ready as %s. Panel text channel=%s, ticket category=%s, staff role=%s",
             self.user, isinstance(panel_channel, discord.TextChannel),
@@ -492,6 +506,7 @@ class Preset(commands.Bot):
 
 
 intents = discord.Intents.default()
+intents.members = True
 intents.message_content = True
 bot = Preset(command_prefix=".",help_command=None,intents=intents,allowed_mentions=discord.AllowedMentions.none())
 
@@ -510,6 +525,25 @@ async def ticketpanel(ctx):
         pass
     if ctx.channel.id != PANEL_CHANNEL:
         await ctx.send(result, delete_after=10)
+
+
+@bot.event
+async def on_member_join(member):
+    if member.bot:
+        return
+    guild = member.guild
+    role = guild.get_role(JOIN_ROLE)
+    channel = guild.get_channel(WELCOME_CHANNEL)
+    if role and role not in member.roles:
+        try:
+            await member.add_roles(role, reason="Preset HQ member joined")
+        except discord.HTTPException:
+            logging.getLogger("discord.client").exception("Could not grant join role to %s", member.id)
+    if isinstance(channel, discord.TextChannel):
+        view = panel(f"{WELCOME_EMOJI} Welcome to Preset HQ!",
+                     f"Glad you’re here, {member.mention}. If you need help with Preset, open a case in <#{PANEL_CHANNEL}>.")
+        await channel.send(view=view, allowed_mentions=discord.AllowedMentions(
+            users=[member], roles=False, everyone=False, replied_user=False))
 
 
 @bot.event
