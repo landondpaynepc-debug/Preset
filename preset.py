@@ -552,5 +552,57 @@ async def on_guild_channel_delete(channel):
         db.execute("DELETE FROM tickets WHERE channel=?", (channel.id,))
 
 
+INFO_TEXT = """## Hey! Welcome to Preset.
+
+We’re glad you’re here. Our team is working behind the scenes on **moderation tools for ER:LC communities**. We’re asking for **a couple of weeks** to finish the next update, test the commands, and make sure each panel is easy to use during a live session.
+
+Our goal is simple. When a staff call comes in, your moderators should be able to find what they need, take action, and get back to the session. That’s the experience we’re building with Preset.
+
+**Thank you for your patience and support.** Whether you’ve been following Preset from the start or just found us, we appreciate you giving us the time to get this right.
+
+**Keep an eye on this channel for our next update.** We’re looking forward to showing you what we’ve been working on and how your staff can put it to use."""
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+async def info(ctx):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only support staff can post the information panel.", delete_after=10)
+    source = ART / "information.png"
+    if ctx.message.attachments:
+        attachment = ctx.message.attachments[0]
+        if attachment.content_type != "image/png":
+            return await ctx.send("Attach the Information banner as a PNG.", delete_after=15)
+        banner = await attachment.to_file(filename="information.png")
+    elif source.is_file():
+        banner = discord.File(source)
+    else:
+        saved = settings(ctx.guild.id).get("info_banner")
+        channel = ctx.guild.get_channel(saved[0]) if saved else None
+        attachment = None
+        if channel:
+            try:
+                message = await channel.fetch_message(saved[1])
+                attachment = next((a for a in message.attachments if a.filename == "information.png"), None)
+            except (discord.NotFound, discord.Forbidden):
+                pass
+        if attachment is None:
+            return await ctx.send("Attach the Information banner to .info once so Preset can reuse it.")
+        banner = await attachment.to_file(filename="information.png")
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(artwork("information.png"),
+        discord.ui.TextDisplay(INFO_TEXT), discord.ui.Separator(),
+        discord.ui.TextDisplay("**See you soon!**\n*The Core Team - Preset*")))
+    try:
+        posted = await ctx.send(view=view, file=banner)
+    finally:
+        banner.close()
+    save(ctx.guild.id, info_banner=[ctx.channel.id, posted.id])
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
 if __name__ == "__main__":
     bot.run(os.environ["DISCORD_TOKEN"])
