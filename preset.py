@@ -1,4 +1,5 @@
 """Preset Discord bot. Requires discord.py>=2.6,<3 and DISCORD_TOKEN."""
+from pathlib import Path
 import asyncio
 import json
 import logging
@@ -93,16 +94,17 @@ def button(label, action, custom_id=None):
 
 async def open_picker(i):
     types = ticket_types(settings(i.guild_id))
+    if len(types) == 1:
+        name, entry = next(iter(types.items()))
+        draft = CaseDraft(i, name, entry)
+        return await i.response.send_message(view=draft.view(), files=art_files(), ephemeral=True)
     menu = discord.ui.Select(placeholder="Choose a ticket type", options=[
         discord.SelectOption(label=k, value=k, description=v["description"]) for k,v in types.items()])
 
     async def choose(event):
         name = menu.values[0]
-        entry = types[name]
-        async def submit(interaction, values):
-            await create_ticket(interaction, name, entry, values)
-        fields = [(q, None, 750, True) for q in entry["questions"]]
-        await event.response.send_modal(Form(name, fields, submit))
+        draft = CaseDraft(event, name, types[name])
+        await event.response.edit_message(view=draft.view(), attachments=art_files())
 
     menu.callback = choose
     await i.response.send_message(view=panel("Open a ticket", "Select the team you need.", menu), ephemeral=True)
@@ -111,14 +113,110 @@ async def open_picker(i):
 opening = set()
 
 
-async def create_ticket(i, name, entry, values):
+ART = Path(__file__).resolve().parent / "assets"
+
+
+def art_files():
+    return [discord.File(ART / filename) for filename in ("support.png", "support-footer.png")]
+
+
+def artwork(filename):
+    return discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{filename}"))
+
+
+def branded(*items, timeout=900):
+    view = discord.ui.LayoutView(timeout=timeout)
+    view.add_item(discord.ui.Container(artwork("support.png"), *items, artwork("support-footer.png")))
+    return view
+
+
+class CaseDraft:
+    def __init__(self, interaction, name, entry):
+        self.name = name
+        self.entry = entry
+        self.member = discord.utils.escape_markdown(interaction.user.display_name)
+        self.reference = f"PRE-{interaction.id:X}"
+        self.answers = []
+        self.server = ""
+        self.notes = ""
+        self.finished = False
+
+    async def edit(self, i, view):
+        await i.response.edit_message(view=view)
+
+    def field(self, title, hint, value, action, empty_label="Fill in", edit_label="Edit"):
+        control = button(edit_label if value else empty_label, action)
+        if value:
+            control.style = discord.ButtonStyle.success
+        preview = discord.utils.escape_markdown(value[:340]) + ("…" if len(value)>340 else "")
+        return discord.ui.Section(f"**{title}**\n{preview or hint}", accessory=control)
+
+    def view(self):
+        go = button("Continue", self.continue_case)
+        go.disabled = not all(self.answers) or not self.answers or self.finished
+        if not go.disabled:
+            go.style = discord.ButtonStyle.success
+        return branded(
+            discord.ui.TextDisplay(f"### 👋 Hey, {self.member}. Case started.\n`{self.reference}`\n\nFill in the fields below, then continue."),
+            discord.ui.Separator(),
+            self.field("What’s going on? ⭐", "*Describe what you need help with.*", " · ".join(self.answers), self.issue),
+            self.field("Your server", "*Choose this server or enter an ER:LC join code.*", self.server, self.choose_server, "Choose", "Change"),
+            self.field("Anything else we should know?", "*Extra context, links, or steps to reproduce.*", self.notes, self.more),
+            discord.ui.ActionRow(go))
+
+    async def issue(self, i):
+        async def submit(event, values):
+            if not all(values):
+                return await say(event, "Please answer each required question.")
+            self.answers = values
+            await self.edit(event, self.view())
+        fields = [(q, self.answers[n] if self.answers else None, 750, True)
+                  for n, q in enumerate(self.entry["questions"])]
+        await i.response.send_modal(Form("What’s going on?", fields, submit))
+
+    async def more(self, i):
+        async def submit(event, values):
+            self.notes = values[0]
+            await self.edit(event, self.view())
+        form = Form("Anything else?", [("Additional context", self.notes or None, 750, True)], submit)
+        form.fields[0].required = False
+        await i.response.send_modal(form)
+
+    async def choose_server(self, i):
+        async def current(event):
+            self.server = event.guild.name
+            await self.edit(event, self.view())
+        async def manual(event):
+            async def submit(reply, values):
+                if not values[0]:
+                    return await say(reply, "Enter a server name or join code.")
+                self.server = values[0]
+                await self.edit(reply, self.view())
+            await event.response.send_modal(Form("Your server", [("Server name or ER:LC join code", self.server or None, 100, False)], submit))
+        async def back(event):
+            await self.edit(event, self.view())
+        await self.edit(i, branded(discord.ui.TextDisplay("### Your server\nChoose this Discord server or enter an ER:LC server name or join code."),
+            discord.ui.ActionRow(button(i.guild.name[:80], current), button("Enter manually", manual), button("Back", back))))
+
+    async def continue_case(self, i):
+        if self.finished or not self.answers or not all(self.answers):
+            return await say(i, "Complete the required fields in an active draft.")
+        channel = await create_ticket(i, self)
+        if channel:
+            self.finished = True
+            await i.edit_original_response(view=branded(discord.ui.TextDisplay(
+                f"### Case submitted\n`{self.reference}` · Continue in {channel.mention}.")))
+
+
+async def create_ticket(i, draft):
     guild = i.guild
+    name, entry = draft.name, draft.entry
     key = (guild.id, i.user.id)
     if key in opening:
         return await say(i, "Your ticket is being created.")
     opening.add(key)
     try:
-        await i.response.defer(ephemeral=True)
+        await i.response.defer()
         data = settings(guild.id)
         if ticket_types(data).get(name) != entry:
             return await say(i, "The form changed. Please open it again.")
@@ -135,11 +233,16 @@ async def create_ticket(i, name, entry, values):
                         role: access, i.user: access, guild.me: access}, reason="Preset support ticket")
         with db:
             db.execute("INSERT INTO tickets VALUES (?,?,?)", (*key, channel.id))
-        await say(i, f"Your ticket is ready in {channel.mention}.")
-        answers = "\n\n".join(f"**{q}**\n{v}" for q,v in zip(entry["questions"], values))
-        await channel.send(view=panel(name, f"Opened by {i.user.mention}\n\n{answers}",
-            button("Close ticket", close_ticket, "preset:close"), timeout=None))
-        await log(guild, f"Ticket opened · {name} · {channel.mention} · {i.user.mention}")
+        details = f"Opened by {i.user.mention} · `{draft.reference}`\n**Your server**\n{draft.server or 'Unspecified'}"
+        first = panel(name, details, button("Close ticket", close_ticket, "preset:close"), timeout=None)
+        await channel.send(view=first)
+        # Each answer stays below the message limit, including five-question forms.
+        for q, answer in zip(entry["questions"], draft.answers):
+            await channel.send(f"**{q}**\n{answer}")
+        if draft.notes:
+            await channel.send(f"**Additional context**\n{draft.notes}")
+        await log(guild, f"Ticket opened · {draft.reference} · {name} · {channel.mention} · {i.user.mention}")
+        return channel
     except discord.HTTPException as exc:
         await say(i, f"Discord could not finish opening the ticket. {exc}")
     finally:
@@ -168,12 +271,39 @@ async def close_ticket(i):
 
 
 def public_panel(data):
-    return panel(data.get("title", "Preset Support"), data.get("description", "Open a private ticket to contact staff."),
-        button("Open ticket", open_picker, "preset:open"), timeout=None)
+    title = data.get("title", "Preset Support Desk")
+    description = data.get("description", "Need help with Preset or your ER:LC community? Open a case and our support team will take it from there.")
+    return branded(discord.ui.TextDisplay(f"### {title}\n{description}"),
+        discord.ui.TextDisplay("**When you write in, please**\n- Keep each case focused on one issue.\n- Include your server name or ER:LC join code if it’s relevant.\n- Tell us what happened and what you expected to see."),
+        discord.ui.Separator(), discord.ui.TextDisplay("Your draft is private. Support staff can see your answers once you submit the case."),
+        discord.ui.ActionRow(button("Open a Case", open_picker, "preset:open")), timeout=None)
 
 
 DESTINATIONS = {"category":"Ticket category", "staff":"Support role", "tickets":"Ticket panel channel",
                 "logs":"Log channel", "welcome":"Welcome channel"}
+
+publish_locks = {}
+
+
+async def publish_panel(guild, fallback=None):
+    async with publish_locks.setdefault(guild.id, asyncio.Lock()):
+        current = settings(guild.id)
+        dest = guild.get_channel(current.get("tickets")) if current.get("tickets") else fallback
+        if not isinstance(dest, discord.TextChannel):
+            raise ValueError("Choose a ticket panel text channel in .setup.")
+        if not guild.get_role(current.get("staff")) or not guild.get_channel(current.get("category")):
+            raise ValueError("Set the support role and ticket category in .setup first.")
+        view = public_panel(current)
+        old = current.get("published", [])
+        if old and old[0] == dest.id:
+            try:
+                await dest.get_partial_message(old[1]).edit(view=view, attachments=art_files())
+                return f"Panel updated in {dest.mention}."
+            except discord.NotFound:
+                pass
+        msg = await dest.send(view=view, files=art_files())
+        save(guild.id, tickets=dest.id, published=[dest.id, msg.id])
+        return f"Panel published in {dest.mention}."
 
 
 async def configure(i):
@@ -199,21 +329,8 @@ async def configure(i):
             picker.callback = managed(picked)
             return await event.response.send_message(view=panel(choices[key], "Choose a destination.", picker), ephemeral=True)
         if key == "publish":
-            dest = event.guild.get_channel(current.get("tickets"))
-            if not dest or not event.guild.get_role(current.get("staff")) or not event.guild.get_channel(current.get("category")):
-                raise ValueError("Set the ticket panel channel, support role, and ticket category first.")
             await event.response.defer(ephemeral=True)
-            view = public_panel(current)
-            old = current.get("published", [])
-            if old and old[0] == dest.id:
-                try:
-                    await dest.get_partial_message(old[1]).edit(view=view)
-                    return await say(event, f"Panel updated in {dest.mention}.")
-                except discord.NotFound:
-                    pass
-            msg = await dest.send(view=view)
-            save(event.guild_id, published=[dest.id,msg.id])
-            return await say(event, f"Panel published in {dest.mention}.")
+            return await say(event, await publish_panel(event.guild))
         types = ticket_types(current)
         if key == "remove":
             picker = discord.ui.Select(options=[discord.SelectOption(label=n) for n in types])
@@ -276,6 +393,25 @@ class Preset(commands.Bot):
 intents = discord.Intents.default()
 intents.members = intents.message_content = True
 bot = Preset(command_prefix=".",intents=intents,allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command()
+@commands.guild_only()
+async def ticketpanel(ctx):
+    """Publish or refresh the Preset Support Desk."""
+    role = settings(ctx.guild.id).get("staff")
+    if not (ctx.author.guild_permissions.manage_guild or any(r.id == role for r in ctx.author.roles)):
+        return await ctx.send("The support role or Manage Server permission is required.", delete_after=10)
+    try:
+        result = await publish_panel(ctx.guild, ctx.channel)
+    except (ValueError, discord.HTTPException) as exc:
+        return await ctx.send(str(exc)[:1500], delete_after=15)
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    if settings(ctx.guild.id).get("tickets") != ctx.channel.id:
+        await ctx.send(result, delete_after=10)
 
 
 @bot.command()
