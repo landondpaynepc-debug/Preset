@@ -9,6 +9,7 @@ import os
 import sqlite3
 
 import discord
+from aiohttp import web
 from discord.ext import commands
 
 db = sqlite3.connect(os.getenv("PRESET_DB", "preset.sqlite3"))
@@ -31,11 +32,13 @@ def save(guild, **changes):
 
 
 DEFAULT_TYPES = {"Support": {"description": "Get help from staff.", "questions": ["How can we help?"]}}
+PANEL_CHANNEL = 1578295912323743886
+TICKET_CATEGORY = 1578296306600779957
 STAFF_ROLE = 1578290776729976882
 
 
 def staff_role(guild):
-    return guild.get_role(STAFF_ROLE) or guild.get_role(settings(guild.id).get("staff"))
+    return guild.get_role(STAFF_ROLE)
 
 
 def is_staff(member):
@@ -72,17 +75,6 @@ async def log(guild, message):
             logging.exception("Could not deliver log to guild %s", guild.id)
 
 
-def managed(action):
-    async def run(i):
-        if not i.guild or not i.user.guild_permissions.manage_guild:
-            return await say(i, "Manage Server permission is required.")
-        try:
-            await action(i)
-        except (ValueError, discord.HTTPException) as exc:
-            await say(i, str(exc)[:1500])
-    return run
-
-
 class Form(discord.ui.Modal):
     def __init__(self, title, fields, submit):
         super().__init__(title=title)
@@ -105,6 +97,8 @@ def button(label, action, custom_id=None):
 
 
 async def open_picker(i):
+    if i.channel_id != PANEL_CHANNEL:
+        return await say(i, f"Open a case from the support panel in <#{PANEL_CHANNEL}>.")
     types = ticket_types(settings(i.guild_id))
     if len(types) == 1:
         name, entry = next(iter(types.items()))
@@ -235,10 +229,10 @@ async def create_ticket(i, draft):
         row = db.execute("SELECT channel FROM tickets WHERE guild=? AND member=?", key).fetchone()
         if row:
             return await say(i, f"You already have a ticket in <#{row[0]}>.")
-        category = guild.get_channel(data.get("category"))
+        category = guild.get_channel(TICKET_CATEGORY)
         role = staff_role(guild)
         if not isinstance(category, discord.CategoryChannel) or not role or role.is_default():
-            return await say(i, "Staff must configure a ticket category and support role in .ticketpanel settings.")
+            return await say(i, f"Preset needs access to ticket category {TICKET_CATEGORY} and staff role {STAFF_ROLE}.")
         access = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
         channel = await guild.create_text_channel(f"ticket-{i.user.id}", category=category,
             overwrites={guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -372,23 +366,20 @@ def public_panel(data):
         discord.ui.ActionRow(button("Open a Case", open_picker, "preset:open")), timeout=None)
 
 
-DESTINATIONS = {"category":"Ticket category", "staff":"Support role", "tickets":"Ticket panel channel",
-                "logs":"Log channel", "welcome":"Welcome channel"}
-
 publish_locks = {}
 
 
-async def publish_panel(member, fallback=None):
+async def publish_panel(member):
     if not is_staff(member):
         raise ValueError("Only members with the support staff role can publish the ticket panel.")
     guild = member.guild
     async with publish_locks.setdefault(guild.id, asyncio.Lock()):
         current = settings(guild.id)
-        dest = guild.get_channel(current.get("tickets")) if current.get("tickets") else fallback
+        dest = guild.get_channel(PANEL_CHANNEL)
         if not isinstance(dest, discord.TextChannel):
-            raise ValueError("Choose a ticket panel text channel in .ticketpanel settings.")
-        if not guild.get_channel(current.get("category")):
-            raise ValueError("Set the support role and ticket category in .ticketpanel settings first.")
+            raise ValueError(f"Preset cannot access panel channel {PANEL_CHANNEL} in this server.")
+        if not isinstance(guild.get_channel(TICKET_CATEGORY), discord.CategoryChannel):
+            raise ValueError(f"Preset needs access to category {TICKET_CATEGORY} to create private tickets.")
         view = public_panel(current)
         old = current.get("published", [])
         if old and old[0] == dest.id:
@@ -402,94 +393,36 @@ async def publish_panel(member, fallback=None):
         return f"Panel published in {dest.mention}."
 
 
-async def configure(i):
-    data = settings(i.guild_id)
-    choices = {**DESTINATIONS, "copy":"Ticket panel text", "draft":"Ticket draft text", "type":"Add or edit ticket type",
-               "remove":"Remove ticket type", "greeting":"Welcome message", "forum":"Create forum channel",
-               "publish":"Publish ticket panel"}
-    menu = discord.ui.Select(placeholder="Choose a setting", options=[
-        discord.SelectOption(label=v,value=k) for k,v in choices.items()])
-
-    async def select(event):
-        key = menu.values[0]
-        current = settings(event.guild_id)
-        if key in DESTINATIONS:
-            if key == "staff" and event.guild.get_role(STAFF_ROLE):
-                return await say(event, f"Preset uses <@&{STAFF_ROLE}> for support in this server.")
-            picker = discord.ui.RoleSelect() if key == "staff" else discord.ui.ChannelSelect(channel_types=[
-                discord.ChannelType.category if key == "category" else discord.ChannelType.text])
-            async def picked(ev):
-                target = picker.values[0]
-                if key == "staff" and target.id == ev.guild_id:
-                    raise ValueError("Choose a support role other than @everyone.")
-                save(ev.guild_id, **{key:target.id})
-                await say(ev, f"{choices[key]} saved as {target.mention}.")
-            picker.callback = managed(picked)
-            return await event.response.send_message(view=panel(choices[key], "Choose a destination.", picker), ephemeral=True)
-        if key == "publish":
-            await event.response.defer(ephemeral=True)
-            return await say(event, await publish_panel(event.user))
-        types = ticket_types(current)
-        if key == "remove":
-            picker = discord.ui.Select(options=[discord.SelectOption(label=n) for n in types])
-            async def remove(ev):
-                entries = ticket_types(settings(ev.guild_id))
-                if len(entries) < 2:
-                    raise ValueError("Keep at least one ticket type.")
-                entries.pop(picker.values[0], None)
-                save(ev.guild_id, types=entries)
-                await say(ev, "Ticket types updated.")
-            picker.callback = managed(remove)
-            return await event.response.send_message(view=panel("Remove ticket type","Choose a type.", picker), ephemeral=True)
-        fields = {
-            "draft":[(label, draft_copy(current)[field], limit, field == "instructions")
-                     for field, (label, _, limit) in DRAFT_FIELDS.items()],
-            "copy":[("Panel title",current.get("title","Preset Support"),100,False),
-                    ("Panel description",current.get("description","Open a private ticket to contact staff."),1500,True)],
-            "type":[("Type name (reuse a name to edit)",None,45,False),("Menu description",None,100,False),
-                    ("Questions (1–5 lines, max 45 characters each)",None,229,True)],
-            "greeting":[("Welcome text ({member}, {server}, {count})",current.get("greeting","Welcome {member} to {server}!"),1000,True)],
-            "forum":[("Forum name",None,100,False),("Posting guidelines",None,2000,True)]}
-        async def submitted(ev, values):
-            async def apply(interaction):
-                if any(not v for v in values):
-                    raise ValueError("Each field needs a value.")
-                if key == "type":
-                    name, desc, raw = values
-                    questions = [q.strip() for q in raw.splitlines() if q.strip()]
-                    entries = ticket_types(settings(ev.guild_id))
-                    if not 1 <= len(questions) <= 5 or any(len(q)>45 for q in questions):
-                        raise ValueError("Use 1–5 questions, each up to 45 characters.")
-                    if name not in entries and len(entries)>=25:
-                        raise ValueError("Discord supports up to 25 ticket types.")
-                    entries[name] = dict(description=desc,questions=questions)
-                    save(ev.guild_id,types=entries)
-                elif key == "draft":
-                    save(ev.guild_id, draft_text=dict(zip(DRAFT_FIELDS, values)))
-                elif key == "copy":
-                    save(ev.guild_id,title=values[0],description=values[1])
-                elif key == "greeting":
-                    save(ev.guild_id,greeting=values[0])
-                elif key == "forum":
-                    if not ev.user.guild_permissions.manage_channels:
-                        raise ValueError("Manage Channels permission is required.")
-                    await ev.response.defer(ephemeral=True)
-                    forum = await ev.guild.create_forum(values[0],topic=values[1],reason=f"Preset setup by {ev.user.id}")
-                    return await say(ev,f"Created {forum.mention}.")
-                await say(ev,"Saved." + (" Choose Publish ticket panel to update the public message." if key=="copy" else ""))
-            await managed(apply)(ev)
-        await event.response.send_modal(Form(choices[key],fields[key],submitted))
-    menu.callback = managed(select)
-    role = staff_role(i.guild)
-    if role:
-        data["staff"] = role.id
-    lines = [f"**{label}**  " + (f"<{'@&' if key=='staff' else '#'}{data[key]}>" if data.get(key) else "Unset")
-             for key,label in DESTINATIONS.items()]
-    lines.append("**Ticket types**  " + ", ".join(ticket_types(data)))
-    await i.response.send_message(view=panel("Preset settings","\n".join(lines),menu),ephemeral=True)
-
-
 class Preset(commands.Bot):
+    health_runner = None
+
+    async def health(self, request):
+        ready = self.is_ready()
+        return web.Response(text="ready" if ready else "connecting", status=200 if ready else 503)
+
+    async def on_ready(self):
+        if self.health_runner is None and (os.getenv("RENDER") or os.getenv("PORT")):
+            app = web.Application()
+            app.router.add_get("/", self.health)
+            app.router.add_get("/health", self.health)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+            self.health_runner = runner
+        panel_channel = self.get_channel(PANEL_CHANNEL)
+        category = self.get_channel(TICKET_CATEGORY)
+        logging.getLogger("discord.client").info(
+            "Preset ready as %s. Panel text channel=%s, ticket category=%s, staff role=%s",
+            self.user, isinstance(panel_channel, discord.TextChannel),
+            isinstance(category, discord.CategoryChannel),
+            bool(panel_channel and panel_channel.guild.get_role(STAFF_ROLE)))
+
+    async def close(self):
+        if self.health_runner:
+            await self.health_runner.cleanup()
+            self.health_runner = None
+        await super().close()
+
     async def setup_hook(self):
         self.add_view(public_panel({}))
         controls = discord.ui.LayoutView(timeout=None)
@@ -498,61 +431,24 @@ class Preset(commands.Bot):
 
 
 intents = discord.Intents.default()
-intents.members = intents.message_content = True
-bot = Preset(command_prefix=".",intents=intents,allowed_mentions=discord.AllowedMentions.none())
+intents.message_content = True
+bot = Preset(command_prefix=".",help_command=None,intents=intents,allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.group(invoke_without_command=True)
+@bot.command(ignore_extra=False)
 @commands.guild_only()
 async def ticketpanel(ctx):
     """Publish or refresh the Preset Support Desk."""
     try:
-        result = await publish_panel(ctx.author, ctx.channel)
+        result = await publish_panel(ctx.author)
     except (ValueError, discord.HTTPException) as exc:
         return await ctx.send(str(exc)[:1500], delete_after=15)
     try:
         await ctx.message.delete()
     except discord.HTTPException:
         pass
-    if settings(ctx.guild.id).get("tickets") != ctx.channel.id:
+    if ctx.channel.id != PANEL_CHANNEL:
         await ctx.send(result, delete_after=10)
-
-
-@ticketpanel.command(name="settings")
-@commands.guild_only()
-@commands.has_guild_permissions(manage_guild=True)
-async def ticket_settings(ctx):
-    await ctx.send(view=panel("Preset settings","Manage this server’s tickets, forums, logs, and welcomes.",
-                              button("Open settings", managed(configure))))
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
-
-
-@ticket_settings.error
-async def settings_error(ctx, error):
-    if isinstance(error, commands.CheckFailure):
-        await ctx.send("Run .ticketpanel settings in a server where you have Manage Server permission.",delete_after=10)
-    else:
-        raise error
-
-
-@bot.event
-async def on_member_join(member):
-    data = settings(member.guild.id)
-    await log(member.guild,f"Member joined · {member.mention}")
-    dest = member.guild.get_channel(data.get("welcome"))
-    if dest:
-        message = data.get("greeting","Welcome {member} to {server}!")
-        await dest.send(message.replace("{server}",member.guild.name).replace("{count}",str(member.guild.member_count))
-                        .replace("{member}",member.mention)[:2000],
-                        allowed_mentions=discord.AllowedMentions(users=[member]))
-
-
-@bot.event
-async def on_member_remove(member):
-    await log(member.guild,f"Member left · {member.mention}")
 
 
 @bot.event
