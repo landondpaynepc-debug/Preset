@@ -2,6 +2,9 @@
 from pathlib import Path
 import asyncio
 from io import BytesIO
+from html import escape
+from base64 import b64encode
+import re
 from weakref import WeakValueDictionary
 import json
 import logging
@@ -34,6 +37,7 @@ def save(guild, **changes):
 DEFAULT_TYPES = {"Support": {"description": "Get help from staff.", "questions": ["How can we help?"]}}
 PANEL_CHANNEL = 1578295912323743886
 WELCOME_CHANNEL = 1578460044524126300
+TRANSCRIPT_CHANNEL = 1578540704571855039
 JOIN_ROLE = 1578265503124824154
 WELCOME_EMOJI = "<:Preset:1578152768911315015>"
 TICKET_CATEGORY = 1578296306600779957
@@ -341,23 +345,129 @@ async def escalate_ticket(i):
     await update_case(i, escalate=True)
 
 
+def html_text(value):
+    return escape(str(value), quote=True)
+
+
+async def transcript(channel, opener, closer, reason):
+    rows = []
+    claimed = "Unclaimed"
+    inquiry = ""
+    ref = str(channel.id)
+    previous = None
+    async for msg in channel.history(limit=None, oldest_first=True):
+        body = html_text(msg.clean_content)
+        bot_card = msg.author.id == bot.user.id
+        for component in msg.components:
+            parts = []
+            for child in getattr(component, "children", []):
+                content = getattr(child, "content", "")
+                if not content:
+                    continue
+                if bot_card and "· Case details" in content:
+                    match = re.search(r"PRE-[A-F0-9]+", content)
+                    if match:
+                        ref = match.group()
+                if bot_card and content.startswith("**Assigned to**"):
+                    claimed = content.removeprefix("**Assigned to**").strip()
+                    match = re.fullmatch(r"<@(\d+)>", claimed)
+                    if match:
+                        user = channel.guild.get_member(int(match.group(1)))
+                        claimed = str(user) if user else match.group(1)
+                if bot_card and "**Additional context**" in content:
+                    inquiry = content
+                parts.append(html_text(content))
+            if parts:
+                body += '<div class="card">' + "\n\n".join(parts) + '</div>'
+        for embed in msg.embeds:
+            lines = [embed.title, embed.description, *(f"{f.name}: {f.value}" for f in embed.fields)]
+            body += '<div class="card">' + '\n'.join(html_text(x) for x in lines if x) + '</div>'
+        for attachment in msg.attachments:
+            if bot_card and attachment.filename == "case-intake.txt":
+                inquiry = (await attachment.read()).decode("utf-8", errors="replace")
+            if attachment.url.startswith("https://"):
+                body += f'\n<a href="{html_text(attachment.url)}">{html_text(attachment.filename)}</a>'
+        stamp = msg.created_at.strftime("%Y-%m-%d %H:%M UTC")
+        grouped = previous and previous.author.id == msg.author.id and (msg.created_at-previous.created_at).total_seconds()<300
+        avatar = "" if grouped else f'<img class="avatar" alt="" src="{html_text(msg.author.display_avatar.url)}">'
+        label = "" if grouped else f'<b>{html_text(msg.author.display_name)}</b> ' + ('<small>APP</small> ' if msg.author.bot else '')
+        rows.append(f'<article><aside>{avatar}</aside><div>{label}<time>{stamp}</time><section>{body}</section></div></article>')
+        previous = msg
+    member = channel.guild.get_member(opener)
+    metadata = {"Ticket": ref, "Channel": "#"+channel.name, "Opened by": f"{member or opener} ({opener})" if member else opener,
+                "Claimed by": claimed, "Closed by": str(closer), "Reason": reason or "None provided",
+                "Opened": channel.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+                "Closed": discord.utils.utcnow().strftime("%Y-%m-%d %H:%M UTC"), "Messages": len(rows)}
+    grid = "".join(f'<div><label>{key}</label>{html_text(value)}</div>' for key,value in metadata.items())
+    banner = b64encode((ART / "support.png").read_bytes()).decode("ascii")
+    css = """*{box-sizing:border-box}body{margin:0;background:#313338;color:#dbdee1;font:15px/1.5 'Segoe UI',sans-serif}
+main{max-width:1000px;margin:auto;padding:24px 16px 60px}.banner{width:100%;border-radius:8px}
+h1,b{color:#fff}h1{margin-bottom:0}p,time,label,footer{color:#b6bac0}time{font-size:12px}
+.grid,.card,.inquiry{background:#292b30;border-radius:8px;padding:14px;margin:8px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px}
+label{display:block;text-transform:uppercase;font-size:11px;font-weight:bold}.inquiry,section{white-space:pre-wrap;overflow-wrap:anywhere}
+article{display:grid;grid-template-columns:40px 1fr;gap:14px;margin:12px 0}article>div{min-width:0}.avatar{width:40px;border-radius:50%}
+a{color:#9dcfff}small{background:#5865f2;color:white;border-radius:4px;padding:2px 4px}footer{border-top:1px solid #525459;margin-top:30px;padding-top:12px}"""
+    doc = (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+           f'<title>Preset transcript · {html_text(ref)}</title><style>{css}</style><main><img class="banner" alt="Preset Support" src="data:image/png;base64,{banner}">'
+           f'<h1>Support · {html_text(ref)}</h1><p>{html_text(channel.guild.name)} · Ticket transcript</p><div class="grid">{grid}</div>'
+           f'<div class="inquiry"><label>Intake</label>{html_text(inquiry or "No intake recorded.")}</div>{"".join(rows)}'
+           '<footer>Preset HQ · End of transcript</footer></main></html>')
+    return discord.File(BytesIO(doc.encode("utf-8")), filename=f"transcript-{channel.id}.html")
+
+
 async def close_ticket(i):
-    row = db.execute("SELECT member FROM tickets WHERE guild=? AND channel=?", (i.guild_id,i.channel_id)).fetchone()
-    if not row or not is_staff(i.user):
+    if not is_staff(i.user):
         return await say(i, "Only support staff can close an active ticket.")
-    async def confirm(event):
+    row = db.execute("SELECT member FROM tickets WHERE guild=? AND channel=?", (i.guild_id,i.channel_id)).fetchone()
+    if not row and i.channel.category_id == TICKET_CATEGORY and i.message.author.id == bot.user.id:
+        match = re.fullmatch(r"ticket-(\d+)", i.channel.name)
+        if match:
+            row = (int(match.group(1)),)
+    if not row:
+        return await say(i, "This channel is not an active ticket.")
+    async def confirm(event, values):
         if not is_staff(event.user):
             return await say(event, "Support staff access is required.")
         await event.response.defer(ephemeral=True)
-        try:
-            await event.channel.delete(reason=f"Ticket closed by {event.user.id}")
-        except discord.HTTPException as exc:
-            return await say(event, f"Could not close ticket. {exc}")
+        dest = event.guild.get_channel(TRANSCRIPT_CHANNEL)
+        if not isinstance(dest, discord.TextChannel):
+            return await say(event, "The transcript channel is unavailable. The ticket is still open.")
+        async with case_locks.setdefault(event.channel_id, asyncio.Lock()):
+            try:
+                file = await transcript(event.channel, row[0], event.user, values[0])
+                try:
+                    archived = settings(event.guild_id).get("archive_retry", {})
+                    key = str(event.channel_id)
+                    summary = f"**Ticket transcript** · #{event.channel.name} · Closed by {event.user.mention}"
+                    if key in archived:
+                        try:
+                            await dest.get_partial_message(archived[key]).edit(content=summary, attachments=[file])
+                        except discord.NotFound:
+                            file.reset(seek=True)
+                            posted = await dest.send(summary, file=file)
+                            archived[key] = posted.id
+                    else:
+                        posted = await dest.send(summary, file=file)
+                        archived = settings(event.guild_id).get("archive_retry", {})
+                        archived[key] = posted.id
+                    save(event.guild_id, archive_retry=archived)
+                finally:
+                    file.close()
+            except discord.HTTPException as exc:
+                return await say(event, f"Transcript delivery failed. The ticket is still open. {exc}")
+            try:
+                await event.channel.delete(reason=f"Ticket closed by {event.user.id}")
+            except discord.HTTPException as exc:
+                return await say(event, f"Transcript saved, but channel deletion failed. {exc}")
+            archived = settings(event.guild_id).get("archive_retry", {})
+            archived.pop(key, None)
+            save(event.guild_id, archive_retry=archived)
         with db:
             db.execute("DELETE FROM tickets WHERE channel=?", (event.channel_id,))
         await log(event.guild, f"Ticket closed · channel {event.channel_id} · <@{row[0]}> · by {event.user.mention}")
-    await i.response.send_message(view=panel("Close ticket?", "This deletes the ticket channel and its messages.",
-        button("Delete ticket channel", confirm)), ephemeral=True)
+    form = Form("Archive and close ticket", [("Closure reason (optional)", None, 500, True)], confirm)
+    form.fields[0].required = False
+    await i.response.send_modal(form)
 
 
 def public_panel(data):
@@ -469,6 +579,11 @@ class Preset(commands.Bot):
             await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
             self.health_runner = runner
         panel_channel = self.get_channel(PANEL_CHANNEL)
+        archive = self.get_channel(TRANSCRIPT_CHANNEL)
+        if isinstance(archive, discord.TextChannel):
+            perms = archive.permissions_for(archive.guild.me)
+            logging.getLogger("discord.client").info("Transcript channel ready=%s",
+                perms.view_channel and perms.send_messages and perms.attach_files)
         category = self.get_channel(TICKET_CATEGORY)
         welcome = self.get_channel(WELCOME_CHANNEL)
         if isinstance(welcome, discord.TextChannel):
