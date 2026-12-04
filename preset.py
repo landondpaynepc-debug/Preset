@@ -286,7 +286,7 @@ def case_card(member, role, draft):
         full = "\n\n".join(f"{q}\n{a}" for q,a in fields)
         files.append(discord.File(BytesIO(full.encode("utf-8")), filename="case-intake.txt"))
         responses = [f"**{clean(q)[:100]}**\n{clean(a)[:115]}{'…' if len(clean(a)) > 115 else ''}" for q,a in fields]
-    box = discord.ui.Container(discord.ui.TextDisplay(heading), discord.ui.Separator(),
+    box = discord.ui.Container(artwork("support.png"), discord.ui.TextDisplay(heading), discord.ui.Separator(),
         discord.ui.TextDisplay("\n\n".join(responses)))
     if files:
         box.add_item(discord.ui.File("attachment://case-intake.txt"))
@@ -296,7 +296,7 @@ def case_card(member, role, draft):
     box.add_item(case_controls())
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(box)
-    return view, files
+    return view, [discord.File(ART / "support.png"), *files]
 
 
 case_locks = WeakValueDictionary()
@@ -395,6 +395,45 @@ async def publish_panel(member):
 
 class Preset(commands.Bot):
     health_runner = None
+    banners_checked = False
+
+    async def refresh_case_banners(self, category):
+        updated = 0
+        for channel in category.text_channels:
+            if not channel.name.startswith("ticket-"):
+                continue
+            try:
+                async with case_locks.setdefault(channel.id, asyncio.Lock()):
+                    async for message in channel.history(limit=3, oldest_first=True):
+                        if message.author.id != self.user.id or not message.components:
+                            continue
+                        view = discord.ui.LayoutView.from_message(message, timeout=None)
+                        box = view.children[0]
+                        if not isinstance(box, discord.ui.Container) or not view.find_item(101):
+                            continue
+                        items = list(box.children)
+                        if isinstance(items[0], discord.ui.MediaGallery):
+                            break
+                        row = items[-1]
+                        if [getattr(b, "custom_id", None) for b in row.children] != [
+                                "preset:claim", "preset:escalate", "preset:close"]:
+                            continue
+                        box.clear_items()
+                        box.add_item(artwork("support.png"))
+                        for item in items[:-1]:
+                            box.add_item(item)
+                        box.add_item(case_controls(row.children[0].disabled, row.children[1].disabled))
+                        banner = discord.File(ART / "support.png")
+                        try:
+                            await message.edit(view=view, attachments=[*message.attachments, banner],
+                                               allowed_mentions=discord.AllowedMentions.none())
+                        finally:
+                            banner.close()
+                        updated += 1
+                        break
+            except discord.HTTPException:
+                logging.getLogger("discord.client").exception("Could not refresh case banner in %s", channel.id)
+        logging.getLogger("discord.client").info("Existing case cards updated with support banner: %s", updated)
 
     async def health(self, request):
         ready = self.is_ready()
@@ -416,6 +455,9 @@ class Preset(commands.Bot):
             self.user, isinstance(panel_channel, discord.TextChannel),
             isinstance(category, discord.CategoryChannel),
             bool(panel_channel and panel_channel.guild.get_role(STAFF_ROLE)))
+        if isinstance(category, discord.CategoryChannel) and not self.banners_checked:
+            self.banners_checked = True
+            await self.refresh_case_banners(category)
 
     async def close(self):
         if self.health_runner:
