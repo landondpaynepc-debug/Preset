@@ -1,6 +1,8 @@
 """Preset Discord bot. Requires discord.py>=2.6,<3 and DISCORD_TOKEN."""
 from pathlib import Path
 import asyncio
+from io import BytesIO
+from weakref import WeakValueDictionary
 import json
 import logging
 import os
@@ -29,6 +31,16 @@ def save(guild, **changes):
 
 
 DEFAULT_TYPES = {"Support": {"description": "Get help from staff.", "questions": ["How can we help?"]}}
+STAFF_ROLE = 1578290776729976882
+
+
+def staff_role(guild):
+    return guild.get_role(STAFF_ROLE) or guild.get_role(settings(guild.id).get("staff"))
+
+
+def is_staff(member):
+    role = staff_role(member.guild)
+    return bool(role and not role.is_default() and role in member.roles)
 
 
 def ticket_types(data):
@@ -224,7 +236,7 @@ async def create_ticket(i, draft):
         if row:
             return await say(i, f"You already have a ticket in <#{row[0]}>.")
         category = guild.get_channel(data.get("category"))
-        role = guild.get_role(data.get("staff"))
+        role = staff_role(guild)
         if not isinstance(category, discord.CategoryChannel) or not role or role.is_default():
             return await say(i, "Staff must configure a ticket category and support role in .setup.")
         access = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
@@ -233,14 +245,19 @@ async def create_ticket(i, draft):
                         role: access, i.user: access, guild.me: access}, reason="Preset support ticket")
         with db:
             db.execute("INSERT INTO tickets VALUES (?,?,?)", (*key, channel.id))
-        details = f"Opened by {i.user.mention} · `{draft.reference}`\n**Your server**\n{draft.server or 'Unspecified'}"
-        first = panel(name, details, button("Close ticket", close_ticket, "preset:close"), timeout=None)
-        await channel.send(view=first)
-        # Each answer stays below the message limit, including five-question forms.
-        for q, answer in zip(entry["questions"], draft.answers):
-            await channel.send(f"**{q}**\n{answer}")
-        if draft.notes:
-            await channel.send(f"**Additional context**\n{draft.notes}")
+        card, files = case_card(i.user, role, draft)
+        try:
+            await channel.send(view=card, files=files, allowed_mentions=discord.AllowedMentions(
+                roles=[role], users=False, everyone=False, replied_user=False))
+        except discord.HTTPException:
+            try:
+                await channel.delete(reason="Could not deliver the opening case card")
+            except discord.HTTPException:
+                await say(i, f"Your channel {channel.mention} was created, but Preset could not post your answers. Contact staff.")
+                return
+            with db:
+                db.execute("DELETE FROM tickets WHERE channel=?", (channel.id,))
+            raise
         await log(guild, f"Ticket opened · {draft.reference} · {name} · {channel.mention} · {i.user.mention}")
         return channel
     except discord.HTTPException as exc:
@@ -249,14 +266,90 @@ async def create_ticket(i, draft):
         opening.discard(key)
 
 
+def case_controls(claimed=False, escalated=False):
+    claim = button("Claimed" if claimed else "Claim", claim_ticket, "preset:claim")
+    claim.style = discord.ButtonStyle.success
+    claim.disabled = claimed
+    escalate = button("Escalated" if escalated else "Escalate", escalate_ticket, "preset:escalate")
+    escalate.emoji = "🟡"
+    escalate.disabled = escalated
+    close = button("Close", close_ticket, "preset:close")
+    close.style = discord.ButtonStyle.danger
+    return discord.ui.ActionRow(claim, escalate, close)
+
+
+def case_card(member, role, draft):
+    clean = discord.utils.escape_markdown
+    fields = [*zip(draft.entry["questions"], draft.answers),
+              ("Additional context", draft.notes or "None provided.")]
+    heading = (f"## {clean(draft.name)} · Case details\n`{draft.reference}`\n\n"
+               f"**Opened by**  {member.mention}\n**Server**  {clean(draft.server or 'Unspecified')}\n"
+               f"**Support team**  {role.mention}")
+    responses = [f"**{clean(q)}**\n{clean(a)}" for q,a in fields]
+    files = []
+    # Discord limits combined Components V2 text to 4,000 characters.
+    if sum(len(t.encode("utf-16-le")) // 2 for t in [heading, *responses]) > 3550:
+        full = "\n\n".join(f"{q}\n{a}" for q,a in fields)
+        files.append(discord.File(BytesIO(full.encode("utf-8")), filename="case-intake.txt"))
+        responses = [f"**{clean(q)[:100]}**\n{clean(a)[:115]}{'…' if len(clean(a)) > 115 else ''}" for q,a in fields]
+    box = discord.ui.Container(discord.ui.TextDisplay(heading), discord.ui.Separator(),
+        discord.ui.TextDisplay("\n\n".join(responses)))
+    if files:
+        box.add_item(discord.ui.File("attachment://case-intake.txt"))
+    box.add_item(discord.ui.Separator())
+    box.add_item(discord.ui.TextDisplay("**Assigned to**  Unclaimed", id=101))
+    box.add_item(discord.ui.TextDisplay("**Priority**  Standard", id=102))
+    box.add_item(case_controls())
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(box)
+    return view, files
+
+
+case_locks = WeakValueDictionary()
+
+
+async def update_case(i, *, escalate):
+    if not is_staff(i.user):
+        return await say(i, "Only support staff can manage this case.")
+    await i.response.defer()
+    lock = case_locks.setdefault(i.channel_id, asyncio.Lock())
+    async with lock:
+        if not db.execute("SELECT 1 FROM tickets WHERE guild=? AND channel=?", (i.guild_id,i.channel_id)).fetchone():
+            return await say(i, "This ticket is no longer active.")
+        try:
+            message = await i.channel.fetch_message(i.message.id)
+            view = discord.ui.LayoutView.from_message(message, timeout=None)
+            box = view.children[0]
+            row = box.children[-1]
+            claimed, escalated = (item.disabled for item in row.children[:2])
+            if (escalated if escalate else claimed):
+                return await say(i, "This case has already been escalated." if escalate else "This case has already been claimed.")
+            status = view.find_item(102 if escalate else 101)
+            status.content = (f"**Priority**  🟡 Escalated by {i.user.mention}" if escalate
+                              else f"**Assigned to**  {i.user.mention}")
+            box.remove_item(row)
+            box.add_item(case_controls(claimed or not escalate, escalated or escalate))
+            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            return await say(i, f"Could not update this case. {exc}")
+        action = "escalated" if escalate else "claimed"
+        await log(i.guild, f"Ticket {action} · {i.channel.mention} · by {i.user.mention}")
+
+
+async def claim_ticket(i):
+    await update_case(i, escalate=False)
+
+
+async def escalate_ticket(i):
+    await update_case(i, escalate=True)
+
+
 async def close_ticket(i):
     row = db.execute("SELECT member FROM tickets WHERE guild=? AND channel=?", (i.guild_id,i.channel_id)).fetchone()
-    role = settings(i.guild_id).get("staff")
-    if not row or not (i.user.guild_permissions.manage_guild or any(r.id == role for r in i.user.roles)):
+    if not row or not is_staff(i.user):
         return await say(i, "Only support staff can close an active ticket.")
     async def confirm(event):
-        if not (event.user.guild_permissions.manage_guild or any(
-                r.id == settings(event.guild_id).get("staff") for r in event.user.roles)):
+        if not is_staff(event.user):
             return await say(event, "Support staff access is required.")
         await event.response.defer(ephemeral=True)
         try:
@@ -285,13 +378,16 @@ DESTINATIONS = {"category":"Ticket category", "staff":"Support role", "tickets":
 publish_locks = {}
 
 
-async def publish_panel(guild, fallback=None):
+async def publish_panel(member, fallback=None):
+    if not is_staff(member):
+        raise ValueError("Only members with the support staff role can publish the ticket panel.")
+    guild = member.guild
     async with publish_locks.setdefault(guild.id, asyncio.Lock()):
         current = settings(guild.id)
         dest = guild.get_channel(current.get("tickets")) if current.get("tickets") else fallback
         if not isinstance(dest, discord.TextChannel):
             raise ValueError("Choose a ticket panel text channel in .setup.")
-        if not guild.get_role(current.get("staff")) or not guild.get_channel(current.get("category")):
+        if not guild.get_channel(current.get("category")):
             raise ValueError("Set the support role and ticket category in .setup first.")
         view = public_panel(current)
         old = current.get("published", [])
@@ -318,6 +414,8 @@ async def configure(i):
         key = menu.values[0]
         current = settings(event.guild_id)
         if key in DESTINATIONS:
+            if key == "staff" and event.guild.get_role(STAFF_ROLE):
+                return await say(event, f"Preset uses <@&{STAFF_ROLE}> for support in this server.")
             picker = discord.ui.RoleSelect() if key == "staff" else discord.ui.ChannelSelect(channel_types=[
                 discord.ChannelType.category if key == "category" else discord.ChannelType.text])
             async def picked(ev):
@@ -330,7 +428,7 @@ async def configure(i):
             return await event.response.send_message(view=panel(choices[key], "Choose a destination.", picker), ephemeral=True)
         if key == "publish":
             await event.response.defer(ephemeral=True)
-            return await say(event, await publish_panel(event.guild))
+            return await say(event, await publish_panel(event.user))
         types = ticket_types(current)
         if key == "remove":
             picker = discord.ui.Select(options=[discord.SelectOption(label=n) for n in types])
@@ -378,6 +476,9 @@ async def configure(i):
             await managed(apply)(ev)
         await event.response.send_modal(Form(choices[key],fields[key],submitted))
     menu.callback = managed(select)
+    role = staff_role(i.guild)
+    if role:
+        data["staff"] = role.id
     lines = [f"**{label}**  " + (f"<{'@&' if key=='staff' else '#'}{data[key]}>" if data.get(key) else "Unset")
              for key,label in DESTINATIONS.items()]
     lines.append("**Ticket types**  " + ", ".join(ticket_types(data)))
@@ -387,7 +488,9 @@ async def configure(i):
 class Preset(commands.Bot):
     async def setup_hook(self):
         self.add_view(public_panel({}))
-        self.add_view(panel("Ticket", "Support", button("Close ticket", close_ticket, "preset:close"),timeout=None))
+        controls = discord.ui.LayoutView(timeout=None)
+        controls.add_item(case_controls())
+        self.add_view(controls)
 
 
 intents = discord.Intents.default()
@@ -399,11 +502,8 @@ bot = Preset(command_prefix=".",intents=intents,allowed_mentions=discord.Allowed
 @commands.guild_only()
 async def ticketpanel(ctx):
     """Publish or refresh the Preset Support Desk."""
-    role = settings(ctx.guild.id).get("staff")
-    if not (ctx.author.guild_permissions.manage_guild or any(r.id == role for r in ctx.author.roles)):
-        return await ctx.send("The support role or Manage Server permission is required.", delete_after=10)
     try:
-        result = await publish_panel(ctx.guild, ctx.channel)
+        result = await publish_panel(ctx.author, ctx.channel)
     except (ValueError, discord.HTTPException) as exc:
         return await ctx.send(str(exc)[:1500], delete_after=15)
     try:
