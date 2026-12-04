@@ -361,7 +361,7 @@ def public_panel(data):
     title = data.get("title", "Preset Support Desk")
     description = data.get("description", "Need help with Preset or your ER:LC community? Open a case and our support team will take it from there.")
     return branded(discord.ui.TextDisplay(f"### {title}\n{description}"),
-        discord.ui.TextDisplay("**When you write in, please**\n- Keep each case focused on one issue.\n- Include your server name or ER:LC join code if it’s relevant.\n- Tell us what happened and what you expected to see."),
+        discord.ui.TextDisplay("**When you write in, please**\n- Keep each case focused on one issue.\n- Include your server name if it’s relevant.\n- Tell us what happened and what you expected to see."),
         discord.ui.Separator(), discord.ui.TextDisplay("Your draft is private. Support staff can see your answers once you submit the case."),
         discord.ui.ActionRow(button("Open a Case", open_picker, "preset:open")), timeout=None)
 
@@ -396,6 +396,23 @@ async def publish_panel(member):
 class Preset(commands.Bot):
     health_runner = None
     banners_checked = False
+
+    async def refresh_panel_wording(self, channel):
+        async for message in channel.history(limit=100):
+            if message.author.id != self.user.id or not message.components:
+                continue
+            view = discord.ui.LayoutView.from_message(message, timeout=None)
+            opener = next((item for item in view.walk_children()
+                           if getattr(item, "custom_id", None) == "preset:open"), None)
+            if opener is None:
+                continue
+            opener.callback = open_picker
+            for item in view.walk_children():
+                if isinstance(item, discord.ui.TextDisplay) and "server name or ER:LC join code" in item.content:
+                    item.content = item.content.replace("server name or ER:LC join code", "server name")
+                    await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+                    logging.getLogger("discord.client").info("Updated server-name wording on support panel %s", message.id)
+                    break
 
     async def refresh_case_banners(self, category):
         updated = 0
@@ -458,6 +475,8 @@ class Preset(commands.Bot):
         if isinstance(category, discord.CategoryChannel) and not self.banners_checked:
             self.banners_checked = True
             await self.refresh_case_banners(category)
+            if isinstance(panel_channel, discord.TextChannel):
+                await self.refresh_panel_wording(panel_channel)
 
     async def close(self):
         if self.health_runner:
