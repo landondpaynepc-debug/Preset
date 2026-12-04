@@ -142,14 +142,28 @@ def branded(*items, timeout=900):
     return view
 
 
+DRAFT_FIELDS = {
+    "greeting": ("Greeting (use {member} for their name)", "👋 Hey, {member}. Let's open a case.", 120),
+    "instructions": ("Instructions", "Tell the Preset team what happened. You can review your answers before submitting.", 400),
+    "issue": ("Required section title", "What do you need help with?", 45),
+    "notes": ("Optional section title", "Additional details", 45),
+    "continue": ("Submit button label", "Continue", 40),
+}
+
+
+def draft_copy(data):
+    return {key: data.get("draft_text", {}).get(key, default)
+            for key, (_, default, _) in DRAFT_FIELDS.items()}
+
+
 class CaseDraft:
     def __init__(self, interaction, name, entry):
         self.name = name
         self.entry = entry
         self.member = discord.utils.escape_markdown(interaction.user.display_name)
+        self.copy = draft_copy(settings(interaction.guild_id))
         self.reference = f"PRE-{interaction.id:X}"
         self.answers = []
-        self.server = ""
         self.notes = ""
         self.finished = False
 
@@ -164,16 +178,18 @@ class CaseDraft:
         return discord.ui.Section(f"**{title}**\n{preview or hint}", accessory=control)
 
     def view(self):
-        go = button("Continue", self.continue_case)
+        go = button(self.copy["continue"], self.continue_case)
         go.disabled = not all(self.answers) or not self.answers or self.finished
         if not go.disabled:
             go.style = discord.ButtonStyle.success
+        greeting = self.copy["greeting"].replace("{member}", self.member)
+        server_button = discord.ui.Button(label="Choose", disabled=True)
         return branded(
-            discord.ui.TextDisplay(f"### 👋 Hey, {self.member}. Case started.\n`{self.reference}`\n\nFill in the fields below, then continue."),
+            discord.ui.TextDisplay(f"### {greeting}\n`{self.reference}`\n\n{self.copy['instructions']}"),
             discord.ui.Separator(),
-            self.field("What’s going on? ⭐", "*Describe what you need help with.*", " · ".join(self.answers), self.issue),
-            self.field("Your server", "*Choose this server or enter an ER:LC join code.*", self.server, self.choose_server, "Choose", "Change"),
-            self.field("Anything else we should know?", "*Extra context, links, or steps to reproduce.*", self.notes, self.more),
+            self.field(self.copy["issue"] + " ⭐", "*Describe what happened.*", " · ".join(self.answers), self.issue),
+            discord.ui.Section("**Your server**\n*Server selection is paused while we build the Preset website.*", accessory=server_button),
+            self.field(self.copy["notes"], "*Optional · Links, screenshots, or steps to reproduce.*", self.notes, self.more),
             discord.ui.ActionRow(go))
 
     async def issue(self, i):
@@ -184,31 +200,15 @@ class CaseDraft:
             await self.edit(event, self.view())
         fields = [(q, self.answers[n] if self.answers else None, 750, True)
                   for n, q in enumerate(self.entry["questions"])]
-        await i.response.send_modal(Form("What’s going on?", fields, submit))
+        await i.response.send_modal(Form(self.copy["issue"], fields, submit))
 
     async def more(self, i):
         async def submit(event, values):
             self.notes = values[0]
             await self.edit(event, self.view())
-        form = Form("Anything else?", [("Additional context", self.notes or None, 750, True)], submit)
+        form = Form(self.copy["notes"], [(self.copy["notes"], self.notes or None, 750, True)], submit)
         form.fields[0].required = False
         await i.response.send_modal(form)
-
-    async def choose_server(self, i):
-        async def current(event):
-            self.server = event.guild.name
-            await self.edit(event, self.view())
-        async def manual(event):
-            async def submit(reply, values):
-                if not values[0]:
-                    return await say(reply, "Enter a server name or join code.")
-                self.server = values[0]
-                await self.edit(reply, self.view())
-            await event.response.send_modal(Form("Your server", [("Server name or ER:LC join code", self.server or None, 100, False)], submit))
-        async def back(event):
-            await self.edit(event, self.view())
-        await self.edit(i, branded(discord.ui.TextDisplay("### Your server\nChoose this Discord server or enter an ER:LC server name or join code."),
-            discord.ui.ActionRow(button(i.guild.name[:80], current), button("Enter manually", manual), button("Back", back))))
 
     async def continue_case(self, i):
         if self.finished or not self.answers or not all(self.answers):
@@ -238,7 +238,7 @@ async def create_ticket(i, draft):
         category = guild.get_channel(data.get("category"))
         role = staff_role(guild)
         if not isinstance(category, discord.CategoryChannel) or not role or role.is_default():
-            return await say(i, "Staff must configure a ticket category and support role in .setup.")
+            return await say(i, "Staff must configure a ticket category and support role in .ticketpanel settings.")
         access = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
         channel = await guild.create_text_channel(f"ticket-{i.user.id}", category=category,
             overwrites={guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -283,7 +283,7 @@ def case_card(member, role, draft):
     fields = [*zip(draft.entry["questions"], draft.answers),
               ("Additional context", draft.notes or "None provided.")]
     heading = (f"## {clean(draft.name)} · Case details\n`{draft.reference}`\n\n"
-               f"**Opened by**  {member.mention}\n**Server**  {clean(draft.server or 'Unspecified')}\n"
+               f"**Opened by**  {member.mention}\n"
                f"**Support team**  {role.mention}")
     responses = [f"**{clean(q)}**\n{clean(a)}" for q,a in fields]
     files = []
@@ -386,9 +386,9 @@ async def publish_panel(member, fallback=None):
         current = settings(guild.id)
         dest = guild.get_channel(current.get("tickets")) if current.get("tickets") else fallback
         if not isinstance(dest, discord.TextChannel):
-            raise ValueError("Choose a ticket panel text channel in .setup.")
+            raise ValueError("Choose a ticket panel text channel in .ticketpanel settings.")
         if not guild.get_channel(current.get("category")):
-            raise ValueError("Set the support role and ticket category in .setup first.")
+            raise ValueError("Set the support role and ticket category in .ticketpanel settings first.")
         view = public_panel(current)
         old = current.get("published", [])
         if old and old[0] == dest.id:
@@ -404,7 +404,7 @@ async def publish_panel(member, fallback=None):
 
 async def configure(i):
     data = settings(i.guild_id)
-    choices = {**DESTINATIONS, "copy":"Ticket panel text", "type":"Add or edit ticket type",
+    choices = {**DESTINATIONS, "copy":"Ticket panel text", "draft":"Ticket draft text", "type":"Add or edit ticket type",
                "remove":"Remove ticket type", "greeting":"Welcome message", "forum":"Create forum channel",
                "publish":"Publish ticket panel"}
     menu = discord.ui.Select(placeholder="Choose a setting", options=[
@@ -442,6 +442,8 @@ async def configure(i):
             picker.callback = managed(remove)
             return await event.response.send_message(view=panel("Remove ticket type","Choose a type.", picker), ephemeral=True)
         fields = {
+            "draft":[(label, draft_copy(current)[field], limit, field == "instructions")
+                     for field, (label, _, limit) in DRAFT_FIELDS.items()],
             "copy":[("Panel title",current.get("title","Preset Support"),100,False),
                     ("Panel description",current.get("description","Open a private ticket to contact staff."),1500,True)],
             "type":[("Type name (reuse a name to edit)",None,45,False),("Menu description",None,100,False),
@@ -462,6 +464,8 @@ async def configure(i):
                         raise ValueError("Discord supports up to 25 ticket types.")
                     entries[name] = dict(description=desc,questions=questions)
                     save(ev.guild_id,types=entries)
+                elif key == "draft":
+                    save(ev.guild_id, draft_text=dict(zip(DRAFT_FIELDS, values)))
                 elif key == "copy":
                     save(ev.guild_id,title=values[0],description=values[1])
                 elif key == "greeting":
@@ -482,7 +486,7 @@ async def configure(i):
     lines = [f"**{label}**  " + (f"<{'@&' if key=='staff' else '#'}{data[key]}>" if data.get(key) else "Unset")
              for key,label in DESTINATIONS.items()]
     lines.append("**Ticket types**  " + ", ".join(ticket_types(data)))
-    await i.response.send_message(view=panel("Preset setup","\n".join(lines),menu),ephemeral=True)
+    await i.response.send_message(view=panel("Preset settings","\n".join(lines),menu),ephemeral=True)
 
 
 class Preset(commands.Bot):
@@ -498,7 +502,7 @@ intents.members = intents.message_content = True
 bot = Preset(command_prefix=".",intents=intents,allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.command()
+@bot.group(invoke_without_command=True)
 @commands.guild_only()
 async def ticketpanel(ctx):
     """Publish or refresh the Preset Support Desk."""
@@ -514,11 +518,11 @@ async def ticketpanel(ctx):
         await ctx.send(result, delete_after=10)
 
 
-@bot.command()
+@ticketpanel.command(name="settings")
 @commands.guild_only()
 @commands.has_guild_permissions(manage_guild=True)
-async def setup(ctx):
-    await ctx.send(view=panel("Preset setup","Manage this server’s tickets, forums, logs, and welcomes.",
+async def ticket_settings(ctx):
+    await ctx.send(view=panel("Preset settings","Manage this server’s tickets, forums, logs, and welcomes.",
                               button("Open settings", managed(configure))))
     try:
         await ctx.message.delete()
@@ -526,10 +530,10 @@ async def setup(ctx):
         pass
 
 
-@setup.error
-async def setup_error(ctx, error):
+@ticket_settings.error
+async def settings_error(ctx, error):
     if isinstance(error, commands.CheckFailure):
-        await ctx.send("Run .setup in a server where you have Manage Server permission.",delete_after=10)
+        await ctx.send("Run .ticketpanel settings in a server where you have Manage Server permission.",delete_after=10)
     else:
         raise error
 
