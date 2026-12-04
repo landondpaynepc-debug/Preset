@@ -682,37 +682,17 @@ Our goal is simple. When a staff call comes in, your moderators should be able t
 @commands.guild_only()
 async def info(ctx):
     if not is_staff(ctx.author):
-        return await ctx.send("Only support staff can post the information panel.", delete_after=10)
-    source = ART / "information.png"
-    if ctx.message.attachments:
-        attachment = ctx.message.attachments[0]
-        if attachment.content_type != "image/png":
-            return await ctx.send("Attach the Information banner as a PNG.", delete_after=15)
-        banner = await attachment.to_file(filename="information.png")
-    elif source.is_file():
-        banner = discord.File(source)
-    else:
-        saved = settings(ctx.guild.id).get("info_banner")
-        channel = ctx.guild.get_channel(saved[0]) if saved else None
-        attachment = None
-        if channel:
-            try:
-                message = await channel.fetch_message(saved[1])
-                attachment = next((a for a in message.attachments if a.filename == "information.png"), None)
-            except (discord.NotFound, discord.Forbidden):
-                pass
-        if attachment is None:
-            return await ctx.send("Attach the Information banner to .info once so Preset can reuse it.")
-        banner = await attachment.to_file(filename="information.png")
+        return await ctx.send("Only support staff can post the information panel.",
+                              nonce=ctx.message.id, delete_after=10)
+    banner = discord.File(ART / "information.webp")
     view = discord.ui.LayoutView(timeout=None)
-    view.add_item(discord.ui.Container(artwork("information.png"),
+    view.add_item(discord.ui.Container(artwork("information.webp"),
         discord.ui.TextDisplay(INFO_TEXT), discord.ui.Separator(),
         discord.ui.TextDisplay("**See you soon!**\n*The Core Team - Preset*")))
     try:
-        posted = await ctx.send(view=view, file=banner)
+        await ctx.send(view=view, file=banner, nonce=ctx.message.id)
     finally:
         banner.close()
-    save(ctx.guild.id, info_banner=[ctx.channel.id, posted.id])
     try:
         await ctx.message.delete()
     except discord.HTTPException:
