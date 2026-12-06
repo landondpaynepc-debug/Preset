@@ -872,7 +872,8 @@ async def command_list(ctx):
         "`.timeout @member minutes [reason]` — Time out a member for up to 28 days.\n"
         "`.untimeout @member [reason]` — Remove a timeout.\n"
         "`.purge amount` — Delete up to 100 recent messages from this channel.\n\n"
-        "**Staff panels**\n"
+        "**Staff tools**\n"
+        "`.say message` — Post a message as Preset.\n"
         "`.ticketpanel` Support · `.info` Information · `.rules` Guidelines · "
         "`.parters` Affiliates · `.addpartner` Add an affiliate"), nonce=ctx.message.id)
 
@@ -941,6 +942,17 @@ async def untimeout(ctx, member: discord.Member, *, reason="No reason provided")
 async def purge(ctx, amount: commands.Range[int, 1, 100]):
     deleted = await ctx.channel.purge(limit=amount, before=ctx.message, reason=audit_reason(ctx, "Channel cleanup"))
     await ctx.send(f"Deleted {len(deleted)} message(s).", nonce=ctx.message.id, delete_after=5)
+
+
+@bot.command(name="say")
+@commands.guild_only()
+@can_moderate()
+async def say_command(ctx, *, message: commands.Range[str, 1, 2000]):
+    await ctx.send(message, nonce=ctx.message.id, allowed_mentions=discord.AllowedMentions.none())
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
 
 
 @bot.event
