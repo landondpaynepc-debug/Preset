@@ -313,29 +313,37 @@ case_locks = WeakValueDictionary()
 async def update_case(i, *, escalate):
     if not is_staff(i.user):
         return await say(i, "Only support staff can manage this case.")
-    await i.response.defer()
-    lock = case_locks.setdefault(i.channel_id, asyncio.Lock())
+    await i.response.defer(ephemeral=True, thinking=True)
+    result = await change_case_status(i.channel, i.message.id, i.user, escalate=escalate)
+    await say(i, result)
+
+
+async def change_case_status(channel, message_id, member, *, escalate):
+    lock = case_locks.setdefault(channel.id, asyncio.Lock())
     async with lock:
-        if not db.execute("SELECT 1 FROM tickets WHERE guild=? AND channel=?", (i.guild_id,i.channel_id)).fetchone():
-            return await say(i, "This ticket is no longer active.")
+        active = db.execute("SELECT 1 FROM tickets WHERE guild=? AND channel=?",
+                            (channel.guild.id, channel.id)).fetchone()
+        if not active and channel.category_id != TICKET_CATEGORY:
+            return "This ticket is no longer active."
         try:
-            message = await i.channel.fetch_message(i.message.id)
+            message = await channel.fetch_message(message_id)
             view = discord.ui.LayoutView.from_message(message, timeout=None)
             box = view.children[0]
             row = box.children[-1]
             claimed, escalated = (item.disabled for item in row.children[:2])
             if (escalated if escalate else claimed):
-                return await say(i, "This case has already been escalated." if escalate else "This case has already been claimed.")
+                return "This case has already been escalated." if escalate else "This case has already been claimed."
             status = view.find_item(102 if escalate else 101)
-            status.content = (f"**Priority**  🟡 Escalated by {i.user.mention}" if escalate
-                              else f"**Assigned to**  {i.user.mention}")
+            status.content = (f"**Priority**  🟡 Escalated by {member.mention}" if escalate
+                              else f"**Assigned to**  {member.mention}")
             box.remove_item(row)
             box.add_item(case_controls(claimed or not escalate, escalated or escalate))
             await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as exc:
-            return await say(i, f"Could not update this case. {exc}")
+            return f"Could not update this case. {exc}"
         action = "escalated" if escalate else "claimed"
-        await log(i.guild, f"Ticket {action} · {i.channel.mention} · by {i.user.mention}")
+        await log(channel.guild, f"Ticket {action} · {channel.mention} · by {member.mention}")
+        return "Ticket escalated." if escalate else "Ticket claimed."
 
 
 async def claim_ticket(i):
@@ -872,6 +880,8 @@ async def command_list(ctx):
         "`.timeout @member minutes [reason]` — Time out a member for up to 28 days.\n"
         "`.untimeout @member [reason]` — Remove a timeout.\n"
         "`.purge amount` — Delete up to 100 recent messages from this channel.\n\n"
+        "**Ticket support · Staff**\n"
+        "`.claim` Assign to yourself · `.escalate` Raise priority · `.close` Archive and close\n\n"
         "**Staff tools**\n"
         "`.say message` — Post a message as Preset.\n"
         "`.ticketpanel` Support · `.info` Information · `.rules` Guidelines · "
@@ -953,6 +963,50 @@ async def say_command(ctx, *, message: commands.Range[str, 1, 2000]):
         await ctx.message.delete()
     except discord.HTTPException:
         pass
+
+
+async def run_ticket_command(ctx, action):
+    channel = ctx.channel
+    if not isinstance(channel, discord.TextChannel) or channel.category_id != TICKET_CATEGORY:
+        return await ctx.send("Run this command inside a Preset ticket.", nonce=ctx.message.id, delete_after=10)
+    async for message in channel.history(limit=10, oldest_first=True):
+        if message.author.id != bot.user.id or not message.components:
+            continue
+        view = discord.ui.LayoutView.from_message(message)
+        if view.find_item(101) is None or view.find_item(102) is None:
+            continue
+        if action == "close":
+            async def open_close_form(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await say(interaction, "Only the staff member who ran .close can use this button.")
+                await close_ticket(interaction)
+
+            return await ctx.send(view=panel("Close this ticket?", "Add a closure reason and archive the transcript.",
+                                             button("Archive and close", open_close_form)), nonce=ctx.message.id)
+        result = await change_case_status(channel, message.id, ctx.author, escalate=action == "escalate")
+        return await ctx.send(result, nonce=ctx.message.id, delete_after=10)
+    await ctx.send("Preset couldn’t find the ticket case card.", nonce=ctx.message.id, delete_after=10)
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+@can_moderate()
+async def claim(ctx):
+    await run_ticket_command(ctx, "claim")
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+@can_moderate()
+async def escalate(ctx):
+    await run_ticket_command(ctx, "escalate")
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+@can_moderate()
+async def close(ctx):
+    await run_ticket_command(ctx, "close")
 
 
 @bot.event
