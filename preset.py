@@ -636,6 +636,22 @@ intents.message_content = True
 bot = Preset(command_prefix=".",help_command=None,intents=intents,allowed_mentions=discord.AllowedMentions.none())
 
 
+@bot.event
+async def on_message(message):
+    if message.author.bot:
+        return
+    ctx = await bot.get_context(message)
+    if ctx.command is None:
+        return
+    try:
+        await message.delete()
+    except discord.NotFound:
+        pass
+    except discord.HTTPException:
+        logging.getLogger("discord.client").warning("Could not delete command message %s", message.id)
+    await bot.invoke(ctx)
+
+
 @bot.command(ignore_extra=False)
 @commands.guild_only()
 async def ticketpanel(ctx):
@@ -644,10 +660,6 @@ async def ticketpanel(ctx):
         result = await publish_panel(ctx.author)
     except (ValueError, discord.HTTPException) as exc:
         return await ctx.send(str(exc)[:1500], delete_after=15)
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
     if ctx.channel.id != PANEL_CHANNEL:
         await ctx.send(result, delete_after=10)
 
@@ -703,10 +715,6 @@ async def info(ctx):
         await ctx.send(view=view, file=banner, nonce=ctx.message.id)
     finally:
         banner.close()
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
 
 
 RULES_TEXT = """**1. Common Sense**
@@ -748,10 +756,6 @@ async def rules(ctx):
     finally:
         for file in files:
             file.close()
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
 
 
 class AffiliateSelect(discord.ui.Select):
@@ -801,10 +805,6 @@ async def post_affiliates(ctx):
         for file in files:
             file.close()
     save(ctx.guild.id, affiliates_panel=[ctx.channel.id, message.id])
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
 
 
 @bot.command(ignore_extra=False)
@@ -959,10 +959,6 @@ async def purge(ctx, amount: commands.Range[int, 1, 100]):
 @can_moderate()
 async def say_command(ctx, *, message: commands.Range[str, 1, 2000]):
     await ctx.send(message, nonce=ctx.message.id, allowed_mentions=discord.AllowedMentions.none())
-    try:
-        await ctx.message.delete()
-    except discord.HTTPException:
-        pass
 
 
 async def run_ticket_command(ctx, action):
