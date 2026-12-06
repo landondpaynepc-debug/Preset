@@ -2,6 +2,7 @@
 from pathlib import Path
 import asyncio
 from io import BytesIO
+from datetime import timedelta
 from html import escape
 from base64 import b64encode
 import re
@@ -838,6 +839,127 @@ async def addpartner(ctx):
 
     await ctx.send(view=panel("Add an affiliate", "Enter the community name and Discord invite.",
                               button("Add partner", open_form)), nonce=ctx.message.id)
+
+
+def can_moderate():
+    async def check(ctx):
+        if not is_staff(ctx.author):
+            raise commands.CheckFailure("Only Preset staff can run moderation commands.")
+        return True
+    return commands.check(check)
+
+
+def check_target(ctx, member):
+    guild = ctx.guild
+    if member.id in (guild.owner_id, ctx.author.id, guild.me.id):
+        raise commands.BadArgument("Choose a member other than yourself, the server owner, or Preset.")
+    if (ctx.author.id != guild.owner_id and member.top_role >= ctx.author.top_role) or member.top_role >= guild.me.top_role:
+        raise commands.BadArgument("The target must be below both your role and Preset’s role.")
+
+
+def audit_reason(ctx, reason):
+    return f"{ctx.author} ({ctx.author.id}) | {reason}"[:512]
+
+
+@bot.command(name="cmds", aliases=["commands"], ignore_extra=False)
+@commands.guild_only()
+async def command_list(ctx):
+    await ctx.send(view=panel("Preset Commands",
+        "**Moderation · Staff with the matching Discord permission**\n"
+        "`.kick @member [reason]` — Remove a member.\n"
+        "`.ban @member [reason]` — Ban a member.\n"
+        "`.unban user_id [reason]` — Lift a ban.\n"
+        "`.timeout @member minutes [reason]` — Time out a member for up to 28 days.\n"
+        "`.untimeout @member [reason]` — Remove a timeout.\n"
+        "`.purge amount` — Delete up to 100 recent messages from this channel.\n\n"
+        "**Staff panels**\n"
+        "`.ticketpanel` Support · `.info` Information · `.rules` Guidelines · "
+        "`.parters` Affiliates · `.addpartner` Add an affiliate"), nonce=ctx.message.id)
+
+
+@bot.command()
+@commands.guild_only()
+@can_moderate()
+@commands.has_guild_permissions(kick_members=True)
+@commands.bot_has_guild_permissions(kick_members=True)
+async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
+    check_target(ctx, member)
+    await member.kick(reason=audit_reason(ctx, reason))
+    await ctx.send(f"Kicked **{discord.utils.escape_markdown(member.display_name)}**.", nonce=ctx.message.id)
+
+
+@bot.command()
+@commands.guild_only()
+@can_moderate()
+@commands.has_guild_permissions(ban_members=True)
+@commands.bot_has_guild_permissions(ban_members=True)
+async def ban(ctx, member: discord.Member, *, reason="No reason provided"):
+    check_target(ctx, member)
+    await member.ban(reason=audit_reason(ctx, reason), delete_message_seconds=0)
+    await ctx.send(f"Banned **{discord.utils.escape_markdown(member.display_name)}**.", nonce=ctx.message.id)
+
+
+@bot.command()
+@commands.guild_only()
+@can_moderate()
+@commands.has_guild_permissions(ban_members=True)
+@commands.bot_has_guild_permissions(ban_members=True)
+async def unban(ctx, user_id: commands.Range[int, 1, 2**64-1], *, reason="No reason provided"):
+    await ctx.guild.unban(discord.Object(id=user_id), reason=audit_reason(ctx, reason))
+    await ctx.send(f"Unbanned user `{user_id}`.", nonce=ctx.message.id)
+
+
+@bot.command()
+@commands.guild_only()
+@can_moderate()
+@commands.has_guild_permissions(moderate_members=True)
+@commands.bot_has_guild_permissions(moderate_members=True)
+async def timeout(ctx, member: discord.Member, minutes: commands.Range[int, 1, 40320], *, reason="No reason provided"):
+    check_target(ctx, member)
+    await member.timeout(timedelta(minutes=minutes), reason=audit_reason(ctx, reason))
+    await ctx.send(f"Timed out **{discord.utils.escape_markdown(member.display_name)}** for {minutes} minute(s).",
+                   nonce=ctx.message.id)
+
+
+@bot.command()
+@commands.guild_only()
+@can_moderate()
+@commands.has_guild_permissions(moderate_members=True)
+@commands.bot_has_guild_permissions(moderate_members=True)
+async def untimeout(ctx, member: discord.Member, *, reason="No reason provided"):
+    check_target(ctx, member)
+    await member.timeout(None, reason=audit_reason(ctx, reason))
+    await ctx.send(f"Removed the timeout for **{discord.utils.escape_markdown(member.display_name)}**.",
+                   nonce=ctx.message.id)
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+@can_moderate()
+@commands.has_permissions(manage_messages=True)
+@commands.bot_has_permissions(manage_messages=True, read_message_history=True)
+async def purge(ctx, amount: commands.Range[int, 1, 100]):
+    deleted = await ctx.channel.purge(limit=amount, before=ctx.message, reason=audit_reason(ctx, "Channel cleanup"))
+    await ctx.send(f"Deleted {len(deleted)} message(s).", nonce=ctx.message.id, delete_after=5)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if ctx.command is None or ctx.command.has_error_handler():
+        return
+    error = getattr(error, "original", error)
+    if isinstance(error, commands.UserInputError):
+        reply = f"{error}\nUsage: `.{ctx.command.qualified_name} {ctx.command.signature}`"
+    elif isinstance(error, commands.CheckFailure):
+        reply = str(error)
+    elif isinstance(error, discord.NotFound):
+        reply = "Discord could not find the requested member, ban, or message."
+    elif isinstance(error, discord.HTTPException):
+        reply = "Discord could not complete this action. Check Preset’s permissions and role position."
+    else:
+        logging.getLogger("discord.client").error("Command failed: %s", ctx.command, exc_info=error)
+        return
+    await ctx.send(reply[:1900], nonce=ctx.message.id, delete_after=15)
 
 
 if __name__ == "__main__":
