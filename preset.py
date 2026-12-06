@@ -615,6 +615,7 @@ class Preset(commands.Bot):
 
     async def setup_hook(self):
         self.add_view(public_panel({}))
+        self.add_view(affiliates_panel({}))
         controls = discord.ui.LayoutView(timeout=None)
         controls.add_item(case_controls())
         self.add_view(controls)
@@ -742,6 +743,101 @@ async def rules(ctx):
         await ctx.message.delete()
     except discord.HTTPException:
         pass
+
+
+class AffiliateSelect(discord.ui.Select):
+    def __init__(self, partners):
+        super().__init__(
+            custom_id="preset:affiliate", placeholder="Choose an affiliate",
+            options=[discord.SelectOption(label=name, value=key) for key, (name, _) in partners.items()]
+                    or [discord.SelectOption(label="No affiliates yet", value="empty")],
+            disabled=not partners,
+        )
+
+    async def callback(self, interaction):
+        partners = settings(interaction.guild_id).get("affiliates", {})
+        partner = partners.get(self.values[0])
+        await interaction.response.edit_message(view=affiliates_panel(partners))
+        if partner is None:
+            return await say(interaction, "That affiliate is no longer available.")
+        name, url = partner
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Join Discord server", url=url))
+        await interaction.followup.send(f"**{discord.utils.escape_markdown(name)}**",
+                                        view=view, ephemeral=True)
+
+
+def affiliates_panel(partners):
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(
+        artwork("affiliates.webp"),
+        discord.ui.TextDisplay("## Preset Affiliates\nSelect a community below to get its Discord invite."
+                               if partners else "## Preset Affiliates\nNo affiliates have been added yet."),
+        discord.ui.ActionRow(AffiliateSelect(partners)),
+        artwork("support-footer.png"),
+    ))
+    return view
+
+
+@bot.command(name="parters", aliases=["partners"], ignore_extra=False)
+@commands.guild_only()
+async def post_affiliates(ctx):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only support staff can post the affiliates panel.", nonce=ctx.message.id, delete_after=10)
+    view = affiliates_panel(settings(ctx.guild.id).get("affiliates", {}))
+    files = [discord.File(ART / name) for name in ("affiliates.webp", "support-footer.png")]
+    try:
+        message = await ctx.send(view=view, files=files, nonce=ctx.message.id)
+    finally:
+        for file in files:
+            file.close()
+    save(ctx.guild.id, affiliates_panel=[ctx.channel.id, message.id])
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+async def addpartner(ctx):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only support staff can add affiliates.", nonce=ctx.message.id, delete_after=10)
+
+    async def submit(interaction, values):
+        if interaction.user.id != ctx.author.id or not is_staff(interaction.user):
+            return await say(interaction, "Only the staff member who opened this form can submit it.")
+        name, invite = values
+        match = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:discord\.gg/|discord(?:app)?\.com/invite/)([A-Za-z0-9-]{2,100})/?", invite, re.IGNORECASE)
+        if not name or match is None:
+            return await say(interaction, "Enter a partner name and a Discord invite link.")
+        key = name.casefold()
+        data = settings(ctx.guild.id)
+        partners = data.get("affiliates", {})
+        if key not in partners and len(partners) >= 25:
+            return await say(interaction, "The dropdown can hold up to 25 affiliates.")
+        partners[key] = [name, "https://discord.gg/" + match.group(1)]
+        save(ctx.guild.id, affiliates=partners)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        posted = data.get("affiliates_panel")
+        channel = ctx.guild.get_channel(posted[0]) if posted else None
+        if channel:
+            try:
+                message = channel.get_partial_message(posted[1])
+                await message.edit(view=affiliates_panel(settings(ctx.guild.id)["affiliates"]))
+            except discord.HTTPException:
+                return await say(interaction, "Affiliate saved. Run .parters to post the updated list.")
+        await say(interaction, "Affiliate saved.")
+
+    async def open_form(interaction):
+        if interaction.user.id != ctx.author.id or not is_staff(interaction.user):
+            return await say(interaction, "Only the staff member who ran .addpartner can use this form.")
+        await interaction.response.send_modal(Form(
+            "Add an affiliate", [("Partner name", None, 50, False),
+                                  ("Discord invite link", None, 135, False)], submit))
+
+    await ctx.send(view=panel("Add an affiliate", "Enter the community name and Discord invite.",
+                              button("Add partner", open_form)), nonce=ctx.message.id)
 
 
 if __name__ == "__main__":
