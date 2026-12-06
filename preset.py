@@ -699,5 +699,50 @@ async def info(ctx):
         pass
 
 
+RULES_TEXT = """**1. Common Sense**
+Exercise good judgment when communicating and sharing media. Avoid disruptive or inappropriate behavior.
+
+**2. Be Respectful**
+Treat all members, staff, and developers with courtesy and professionalism at all times.
+
+**3. No Spamming**
+Do not flood channels with repetitive messages, tickets, reactions, or unnecessary pings.
+
+**4. No Harassment or Hate Speech**
+Harassment, discrimination, bullying, or the use of offensive language will not be tolerated under any circumstances.
+
+**5. Use Forums Properly**
+Support forums and channels are to be used solely for legitimate questions, issues, or feedback.
+
+**6. No Advertising or Self-Promotion**
+Promotion of external servers, services, products, or social media accounts is prohibited without prior staff approval."""
+
+
+@bot.command(ignore_extra=False)
+@commands.guild_only()
+async def rules(ctx):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only support staff can post the rules panel.", nonce=ctx.message.id, delete_after=10)
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(
+        artwork("guidelines.webp"),
+        discord.ui.TextDisplay(RULES_TEXT),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay("All members are expected to comply with Discord’s Terms of Service and Roblox’s Terms of Use. "
+                               "Staff reserve the right to take moderation action at their discretion, including for behavior not explicitly listed above."),
+        artwork("support-footer.png"),
+    ))
+    files = [discord.File(ART / name) for name in ("guidelines.webp", "support-footer.png")]
+    try:
+        await ctx.send(view=view, files=files, nonce=ctx.message.id)
+    finally:
+        for file in files:
+            file.close()
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
 if __name__ == "__main__":
     bot.run(os.environ["DISCORD_TOKEN"])
